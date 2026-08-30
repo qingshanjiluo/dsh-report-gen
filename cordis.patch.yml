@@ -1,0 +1,10 @@
+kind: patch
+metadata:
+  name: dsh-report-gen
+  version: 1.0.0
+  description: DSH 报告生成器插件
+  author: dsh-report-gen
+  license: MIT
+  homepage: https://github.com/qingshanjiluo/dsh-report-gen
+entry: dist/index.js
+client: client/index.tsx

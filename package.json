@@ -1,0 +1,36 @@
+{
+  "name": "dsh-report-gen",
+  "version": "1.0.0",
+  "description": "DSH 报告生成器插件 — 从 JSON/CSV/Markdown 生成结构化报告",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "lint": "eslint src --ext .ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "dsh",
+    "plugin",
+    "report",
+    "generator",
+    "json",
+    "csv",
+    "markdown"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "tsdown": "^0.11.0",
+    "typescript": "^5.5.0"
+  },
+  "peerDependencies": {
+    "cordis": ">=4.0.0"
+  }
+}
