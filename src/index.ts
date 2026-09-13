@@ -1,170 +1,491 @@
 /**
- * dsh-report-gen — 报告生成器
+ * Deterministic data -> Markdown report tools for DeepSeek Harness.
  *
- * 功能：
- * 1. 从 JSON 数据生成报告
- * 2. 从 CSV 数据生成报告
- * 3. Markdown 报告模板
- * 4. 统计摘要
+ * - `report_from_json`: renders JSON text as a Markdown report — tables for
+ *   arrays of objects, inline bullet lines for scalars, fenced blocks for
+ *   nested objects, plus an optional per-column statistics section.
+ * - `report_from_csv`: renders CSV text as a Markdown table with row/column
+ *   counts and min/max/avg/sum aggregates for numeric columns.
+ * - `report_markdown`: normalizes Markdown whitespace and extracts a heading
+ *   outline.
  *
- * 工具：report_from_json, report_from_csv, report_from_markdown, report_template
- * 命令：/report
- * 配置：enabled, outputDir, template
+ * All transforms are pure string functions: no template engine, no
+ * filesystem, no network, no subprocess — behaviour is deterministic and
+ * unit-testable offline.
+ * @module @qingshanjiluo/dsh-report-gen
  */
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { z } from 'zod';
 
-export const name = 'dsh-report-gen';
-export const inject = ['settings', 'tools', 'commands'];
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import z from '@deepseek-ai/schemastery'
 
-const configSchema = z.object({
-  enabled: z.boolean().default(true),
-  outputDir: z.string().default('reports'),
-  template: z.enum(['standard', 'minimal', 'detailed']).default('standard'),
-});
+export const name = 'dsh-report-gen'
+export const inject = ['tools']
 
-type Config = z.infer<typeof configSchema>;
-
-function jsonToMarkdown(data: any, title: string): string {
-  const lines = [`# ${title}\n`, `*生成时间: ${new Date().toLocaleString()}*\n`];
-
-  if (Array.isArray(data)) {
-    if (data.length === 0) return `${lines.join('\n')}\n\n无数据`;
-    const keys = Object.keys(data[0]);
-    lines.push(`| ${keys.join(' | ')} |`);
-    lines.push(`| ${keys.map(() => '---').join(' | ')} |`);
-    for (const row of data.slice(0, 100)) {
-      lines.push(`| ${keys.map(k => String(row[k] ?? '')).join(' | ')} |`);
-    }
-    lines.push(`\n共 ${data.length} 条记录`);
-  } else if (typeof data === 'object') {
-    for (const [key, value] of Object.entries(data)) {
-      lines.push(`## ${key}\n`);
-      if (typeof value === 'object' && value !== null) {
-        lines.push('```json');
-        lines.push(JSON.stringify(value, null, 2));
-        lines.push('```\n');
-      } else {
-        lines.push(`${value}\n`);
-      }
-    }
-  }
-
-  return lines.join('\n');
+/** Deployment configuration. */
+export interface Config {
+  /** Fallback report title used when the caller passes an empty `title`. */
+  defaultTitle: string
+  /** Maximum table rows rendered into the Markdown body; extra rows are truncated with a note. */
+  maxTableRows: number
+  /** Whether `report_from_json` appends the per-column statistics section. */
+  includeStatistics: boolean
 }
 
-function csvToMarkdown(csv: string, title: string): string {
-  const lines = csv.trim().split('\n');
-  const headers = lines[0].split(',').map(h => h.trim());
-  const rows = lines.slice(1).map(l => l.split(',').map(c => c.trim()));
+/** Schemastery config schema. */
+export const Config: z<Config> = z.object({
+  defaultTitle: z.string().default('数据报告'),
+  maxTableRows: z.number().default(200),
+  includeStatistics: z.boolean().default(true),
+})
 
-  const md = [`# ${title}\n`, `| ${headers.join(' | ')} |`, `| ${headers.map(() => '---').join(' | ')} |`];
+interface JsonReport {
+  ok: boolean
+  title: string
+  markdown: string
+  error: string
+}
+
+interface CsvReport {
+  ok: boolean
+  title: string
+  markdown: string
+  rowCount: number
+  colCount: number
+  stats: string[]
+  error: string
+}
+
+interface OutlineReport {
+  ok: boolean
+  markdown: string
+  outline: string[]
+  headings: number
+  error: string
+}
+
+type JsonObject = Record<string, unknown>
+
+const isPlainObject = (value: unknown): value is JsonObject =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isScalar = (value: unknown): boolean => value === null || typeof value !== 'object'
+
+/** Round to 6 decimals so aggregate output stays deterministic and readable. */
+function round(value: number): number {
+  return Math.round(value * 1e6) / 1e6
+}
+
+/** Format any cell value for a Markdown table row. */
+function formatCell(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  const raw = typeof value === 'object' ? JSON.stringify(value) : String(value)
+  return raw.replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>')
+}
+
+/** Union of keys across rows, in first-seen order. */
+function collectKeys(rows: readonly JsonObject[]): string[] {
+  const keys: string[] = []
   for (const row of rows) {
-    md.push(`| ${row.join(' | ')} |`);
+    for (const key of Object.keys(row)) if (!keys.includes(key)) keys.push(key)
   }
-  md.push(`\n共 ${rows.length} 条记录`);
-  return md.join('\n');
+  return keys
 }
 
-function generateStats(data: any[]): Record<string, any> {
-  if (!Array.isArray(data) || data.length === 0) return {};
-  const stats: Record<string, any> = { total: data.length };
-  const keys = Object.keys(data[0]);
+/** Markdown table lines for an array of plain objects (may be empty). */
+function objectTableLines(rows: readonly JsonObject[], maxRows: number): string[] {
+  if (rows.length === 0) return ['_(no records)_', '']
+  const keys = collectKeys(rows)
+  if (keys.length === 0) return ['_(no columns)_', '']
+  const shown = rows.slice(0, Math.max(0, maxRows))
+  const lines = [
+    `| ${keys.map(k => formatCell(k)).join(' | ')} |`,
+    `| ${keys.map(() => '---').join(' | ')} |`,
+  ]
+  for (const row of shown) lines.push(`| ${keys.map(k => formatCell(row[k])).join(' | ')} |`)
+  lines.push('')
+  if (rows.length > shown.length) {
+    lines.push(`_${shown.length} of ${rows.length} rows shown (limit ${maxRows})._`, '')
+  }
+  return lines
+}
 
-  for (const key of keys) {
-    const values = data.map(r => r[key]).filter(v => v !== null && v !== undefined);
-    if (values.every(v => typeof v === 'number')) {
-      const nums = values as number[];
-      stats[key] = {
-        min: Math.min(...nums),
-        max: Math.max(...nums),
-        avg: Math.round(nums.reduce((a, b) => a + b, 0) / nums.length * 100) / 100,
-        sum: nums.reduce((a, b) => a + b, 0),
-      };
+/** `count=… min=… max=… avg=… sum=…` for a non-empty numeric array. */
+function numericAggregate(values: readonly number[]): string {
+  let min = values[0]!
+  let max = values[0]!
+  let sum = 0
+  for (const v of values) {
+    if (v < min) min = v
+    if (v > max) max = v
+    sum += v
+  }
+  const avg = sum / values.length
+  return `count=${values.length} min=${round(min)} max=${round(max)} avg=${round(avg)} sum=${round(sum)}`
+}
+
+/** Per-column statistics lines for a non-empty array of objects. */
+function statisticsLines(rows: readonly JsonObject[]): string[] {
+  const lines: string[] = []
+  for (const key of collectKeys(rows)) {
+    const present = rows.map(r => r[key]).filter(v => v !== undefined && v !== null)
+    if (present.length === 0) continue
+    const numbers = present.filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v),
+    )
+    if (numbers.length > 0) {
+      lines.push(`- \`${key}\` (numeric, n=${numbers.length}): ${numericAggregate(numbers)}`)
     } else {
-      const freq: Record<string, number> = {};
-      for (const v of values) {
-        freq[String(v)] = (freq[String(v)] || 0) + 1;
+      const counts = new Map<string, number>()
+      for (const v of present) {
+        const k = typeof v === 'object' ? JSON.stringify(v) : String(v)
+        counts.set(k, (counts.get(k) ?? 0) + 1)
       }
-      stats[key] = { unique: Object.keys(freq).length, top: Object.entries(freq).sort((a, b) => b[1] - a[1]).slice(0, 5) };
+      const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      const top = sorted.slice(0, 3).map(([k, n]) => `${k} (${n})`).join(', ')
+      lines.push(`- \`${key}\` (text, n=${present.length}): unique=${counts.size}, top=${top}`)
     }
   }
-  return stats;
+  if (lines.length === 0) return []
+  return ['## Statistics', '', ...lines, '']
 }
 
-export function apply(ctx: any, config: Config) {
-  if (!config.enabled) return;
+/** Markdown body (without the `# title` line) for an arbitrary JSON value. */
+function jsonReportBody(data: unknown, config: Config): string[] {
+  const lines: string[] = []
+  if (Array.isArray(data)) {
+    const objectRows = data.filter(isPlainObject)
+    if (objectRows.length === data.length) {
+      lines.push(...objectTableLines(objectRows, config.maxTableRows))
+      if (config.includeStatistics) lines.push(...statisticsLines(objectRows))
+      return lines
+    }
+    lines.push(`_${data.length} item(s)._`, '')
+    const shown = data.slice(0, Math.max(0, config.maxTableRows))
+    for (const item of shown) lines.push(`- ${formatCell(item)}`)
+    if (data.length > shown.length) {
+      lines.push('', `_${shown.length} of ${data.length} items shown (limit ${config.maxTableRows})._`)
+    }
+    lines.push('')
+    return lines
+  }
+  if (isPlainObject(data)) {
+    const scalars = Object.entries(data).filter(([, v]) => isScalar(v))
+    if (scalars.length > 0) {
+      for (const [key, value] of scalars) lines.push(`- **${key}**: ${formatCell(value)}`)
+      lines.push('')
+    }
+    for (const [key, value] of Object.entries(data)) {
+      if (isScalar(value)) continue
+      lines.push(`## ${key}`, '')
+      if (Array.isArray(value)) {
+        const objectRows = value.filter(isPlainObject)
+        if (value.length > 0 && objectRows.length === value.length) {
+          lines.push(...objectTableLines(objectRows, config.maxTableRows))
+          if (config.includeStatistics) lines.push(...statisticsLines(objectRows))
+        } else {
+          lines.push('_List of 0 or mixed items — shown as bullet lines._', '')
+          for (const item of value.slice(0, Math.max(0, config.maxTableRows))) {
+            lines.push(`- ${formatCell(item)}`)
+          }
+          lines.push('')
+        }
+      } else {
+        lines.push('```json', JSON.stringify(value, null, 2), '```', '')
+      }
+    }
+    return lines
+  }
+  lines.push(data === null ? '' : String(data), '')
+  return lines
+}
 
-  ctx.tools.register({
+function runJson(dataText: string, title: string, config: Config): JsonReport {
+  const resolvedTitle = title.trim() === '' ? config.defaultTitle : title
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(dataText)
+  } catch (err) {
+    return {
+      ok: false,
+      title: resolvedTitle,
+      markdown: '',
+      error: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+  const body = jsonReportBody(parsed, config)
+  const markdown = `# ${resolvedTitle}\n\n${body.join('\n')}`.replace(/\n+$/, '') + '\n'
+  return { ok: true, title: resolvedTitle, markdown, error: '' }
+}
+
+/** RFC-4180-ish CSV parser: quoted fields, doubled quotes, embedded commas/newlines, CRLF. */
+function parseCsv(text: string): string[][] {
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
+  const rows: string[][] = []
+  let row: string[] = []
+  let field = ''
+  let quoted = false
+  let i = 0
+  const pushField = () => {
+    row.push(field)
+    field = ''
+  }
+  const pushRow = () => {
+    pushField()
+    rows.push(row)
+    row = []
+  }
+  while (i < text.length) {
+    const ch = text[i]!
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"'
+          i += 2
+          continue
+        }
+        quoted = false
+        i += 1
+        continue
+      }
+      field += ch
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      quoted = true
+      i += 1
+      continue
+    }
+    if (ch === ',') {
+      pushField()
+      i += 1
+      continue
+    }
+    if (ch === '\r' || ch === '\n') {
+      pushRow()
+      i += ch === '\r' && text[i + 1] === '\n' ? 2 : 1
+      continue
+    }
+    field += ch
+    i += 1
+  }
+  if (field !== '' || row.length > 0) pushRow()
+  return rows.filter(r => !(r.length === 1 && r[0] === ''))
+}
+
+function runCsv(csvText: string, title: string, config: Config): CsvReport {
+  const resolvedTitle = title.trim() === '' ? config.defaultTitle : title
+  if (csvText.trim() === '') {
+    return { ok: false, title: resolvedTitle, markdown: '', rowCount: 0, colCount: 0, stats: [], error: 'no CSV rows found' }
+  }
+  const rows = parseCsv(csvText)
+  if (rows.length === 0) {
+    return { ok: false, title: resolvedTitle, markdown: '', rowCount: 0, colCount: 0, stats: [], error: 'no CSV rows found' }
+  }
+  const header = rows[0]!
+  const colCount = header.length
+  const body = rows.slice(1)
+  const rowCount = body.length
+  const normalized = body.map(r => {
+    const copy = r.slice(0, colCount)
+    while (copy.length < colCount) copy.push('')
+    return copy
+  })
+  const lines = [
+    `| ${header.map(h => formatCell(h)).join(' | ')} |`,
+    `| ${header.map(() => '---').join(' | ')} |`,
+  ]
+  const shown = normalized.slice(0, Math.max(0, config.maxTableRows))
+  for (const r of shown) lines.push(`| ${r.map(c => formatCell(c)).join(' | ')} |`)
+  lines.push('')
+  if (shown.length < rowCount) {
+    lines.push(`_${shown.length} of ${rowCount} rows shown (limit ${config.maxTableRows})._`, '')
+  }
+  lines.push(`_${rowCount} data row(s), ${colCount} column(s)._`, '')
+  const stats: string[] = []
+  for (let c = 0; c < colCount; c++) {
+    const values: number[] = []
+    let numeric = true
+    for (const r of normalized) {
+      const cell = r[c]!.trim()
+      if (cell === '') continue
+      const n = Number(cell)
+      if (!Number.isFinite(n)) {
+        numeric = false
+        break
+      }
+      values.push(n)
+    }
+    if (numeric && values.length > 0) {
+      stats.push(`- \`${header[c] ?? `col${c + 1}`}\` (numeric, n=${values.length}): ${numericAggregate(values)}`)
+    }
+  }
+  if (stats.length > 0) lines.push('## Numeric Summary', '', ...stats, '')
+  const markdown = `# ${resolvedTitle}\n\n${lines.join('\n')}`.replace(/\n+$/, '') + '\n'
+  return { ok: true, title: resolvedTitle, markdown, rowCount, colCount, stats, error: '' }
+}
+
+function runMarkdown(mdText: string): OutlineReport {
+  if (mdText.trim() === '') {
+    return { ok: false, markdown: '', outline: [], headings: 0, error: 'markdown input is empty' }
+  }
+  const outline: string[] = []
+  const out: string[] = []
+  let inFence = false
+  for (const raw of mdText.replace(/\r\n?/g, '\n').split('\n')) {
+    let line = raw.replace(/[ \t]+$/, '')
+    if (/^(```|~~~)/.test(line.trim())) {
+      inFence = !inFence
+      out.push(line)
+      continue
+    }
+    if (!inFence) {
+      const heading = /^(#{1,6})(.*)$/.exec(line)
+      if (heading) {
+        const level = heading[1]!.length
+        const text = heading[2]!.trim()
+        line = text === '' ? '#'.repeat(level) : `${'#'.repeat(level)} ${text}`
+        if (text !== '') outline.push(`${'  '.repeat(level - 1)}- ${text}`)
+      }
+    }
+    out.push(line)
+  }
+  const collapsed: string[] = []
+  let blanks = 0
+  for (const line of out) {
+    if (line === '') {
+      blanks += 1
+      if (blanks > 1) continue
+    } else {
+      blanks = 0
+    }
+    collapsed.push(line)
+  }
+  while (collapsed.length > 0 && collapsed[collapsed.length - 1] === '') collapsed.pop()
+  return {
+    ok: true,
+    markdown: collapsed.join('\n') + '\n',
+    outline,
+    headings: outline.length,
+    error: '',
+  }
+}
+
+/**
+ * Register the report-generation tools on `ctx.tools`.
+ * @param ctx - registrant context carrying the tool registry.
+ * @param config - deployment's explicit report defaults.
+ */
+export function apply(ctx: Context, config: Config): void {
+  ctx.tools.register(defineTool({
     name: 'report_from_json',
-    description: '从 JSON 数据生成报告',
-    parameters: z.object({
-      data: z.any().describe('JSON 数据'),
-      title: z.string().default('数据报告'),
-    }),
-    async execute({ data, title }: any) {
-      const markdown = jsonToMarkdown(data, title);
-      const stats = generateStats(data);
-      return { markdown, stats };
+    description:
+      'Render a Markdown report from JSON text. Arrays of objects become tables ' +
+      'with a per-column statistics section (min/max/avg/sum for numeric columns, ' +
+      'unique/top for text columns); objects render scalar fields as inline ' +
+      'bullet lines and nested data as subsections. Pass the JSON document as a ' +
+      'string in dataText. Pass an empty title to use the configured default.',
+    parameters: {
+      dataText: { type: 'string', required: true, description: 'The JSON document as text (object, array, or scalar).' },
+      title: { type: 'string', required: true, description: 'Report title; empty string falls back to the configured defaultTitle.' },
     },
-  });
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true, description: 'Whether the input parsed and the report was generated.' },
+          title: { type: 'string', required: true, description: 'The report title actually used (caller title or configured default).' },
+          markdown: { type: 'string', required: true, description: 'The generated Markdown report; empty when ok is false.' },
+          error: { type: 'string', required: true, description: 'Failure reason; empty when ok is true.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.ok ? value.markdown : value.error }],
+    },
+    isConcurrencySafe: () => true,
+    execute(args) {
+      return Promise.resolve(runJson(args.dataText, args.title, config))
+    },
+  }))
 
-  ctx.tools.register({
+  ctx.tools.register(defineTool({
     name: 'report_from_csv',
-    description: '从 CSV 生成报告',
-    parameters: z.object({
-      file: z.string().describe('CSV 文件路径'),
-      title: z.string().default('CSV 报告'),
-    }),
-    async execute({ file, title }: any) {
-      const filePath = resolve(file);
-      if (!existsSync(filePath)) return { error: `文件不存在: ${file}` };
-      const csv = readFileSync(filePath, 'utf-8');
-      const markdown = csvToMarkdown(csv, title);
-      return { markdown };
+    description:
+      'Render a Markdown table from CSV text and report row/column counts. ' +
+      'Quoted fields (embedded commas, newlines, doubled quotes) are parsed ' +
+      'correctly and ragged rows are padded to the header width; numeric ' +
+      'columns get count/min/max/avg/sum aggregates. Pass the CSV text in ' +
+      'csvText. Pass an empty title to use the configured default.',
+    parameters: {
+      csvText: { type: 'string', required: true, description: 'The CSV document as text; the first row is the header.' },
+      title: { type: 'string', required: true, description: 'Report title; empty string falls back to the configured defaultTitle.' },
     },
-  });
-
-  ctx.tools.register({
-    name: 'report_from_markdown',
-    description: '将 Markdown 报告保存为文件',
-    parameters: z.object({
-      content: z.string(),
-      filename: z.string().default('report.md'),
-    }),
-    async execute({ content, filename }: any) {
-      const outDir = resolve(config.outputDir);
-      const filePath = resolve(outDir, filename);
-      writeFileSync(filePath, content);
-      return { success: true, file: filePath };
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true, description: 'Whether at least a header row was parsed.' },
+          title: { type: 'string', required: true, description: 'The report title actually used.' },
+          markdown: { type: 'string', required: true, description: 'Markdown report: table, counts, numeric summary; empty when ok is false.' },
+          rowCount: { type: 'integer', required: true, description: 'Number of data rows (excluding the header).' },
+          colCount: { type: 'integer', required: true, description: 'Number of columns taken from the header row.' },
+          stats: {
+            type: 'array',
+            required: true,
+            description: 'One aggregate line per fully numeric column; empty when none.',
+            items: { type: 'string' },
+          },
+          error: { type: 'string', required: true, description: 'Failure reason; empty when ok is true.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.ok ? value.markdown : value.error }],
     },
-  });
-
-  ctx.tools.register({
-    name: 'report_template',
-    description: '生成报告模板',
-    parameters: z.object({
-      type: z.enum(['weekly', 'monthly', 'project', 'performance']).default('weekly'),
-    }),
-    async execute({ type }: any) {
-      const templates: Record<string, string> = {
-        weekly: `# 周报\n\n## 本周完成\n- \n\n## 下周计划\n- \n\n## 问题与风险\n- `,
-        monthly: `# 月报\n\n## KPI 达成\n- \n\n## 项目进展\n- \n\n## 资源使用\n- `,
-        project: `# 项目报告\n\n## 项目概览\n- \n\n## 里程碑\n- \n\n## 风险评估\n- `,
-        performance: `# 性能报告\n\n## 基准测试\n- \n\n## 瓶颈分析\n- \n\n## 优化建议\n- `,
-      };
-      return { template: templates[type], type };
+    isConcurrencySafe: () => true,
+    execute(args) {
+      return Promise.resolve(runCsv(args.csvText, args.title, config))
     },
-  });
+  }))
 
-  ctx.commands.register({
-    name: 'report',
-    description: '报告生成',
-    async execute(args: string) {
-      return { content: '用法: /report json|csv|save|template' };
+  ctx.tools.register(defineTool({
+    name: 'report_markdown',
+    description:
+      'Normalize and outline Markdown text: CRLF becomes LF, trailing space is ' +
+      'trimmed, repeated blank lines collapse to one, and ATX headings get ' +
+      'canonical spacing. Returns the normalized document plus an indented ' +
+      'outline of headings (lines inside fenced code blocks are ignored). Pass ' +
+      'the full document in mdText.',
+    parameters: {
+      mdText: { type: 'string', required: true, description: 'The Markdown document to normalize and outline.' },
     },
-  });
-
-  ctx.settings.register({ title: 'report-gen', description: '报告生成器', config: configSchema });
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true, description: 'Whether the input contained non-whitespace text.' },
+          markdown: { type: 'string', required: true, description: 'The normalized Markdown document.' },
+          outline: {
+            type: 'array',
+            required: true,
+            description: 'Heading outline; one line per heading, indented two spaces per level.',
+            items: { type: 'string' },
+          },
+          headings: { type: 'integer', required: true, description: 'Number of headings found.' },
+          error: { type: 'string', required: true, description: 'Failure reason; empty when ok is true.' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.ok
+          ? `${value.markdown}\n## Outline (${value.headings} heading(s))\n${value.outline.length > 0 ? value.outline.join('\n') : '_none_'}`
+          : value.error,
+      }],
+    },
+    isConcurrencySafe: () => true,
+    execute(args) {
+      return Promise.resolve(runMarkdown(args.mdText))
+    },
+  }))
 }

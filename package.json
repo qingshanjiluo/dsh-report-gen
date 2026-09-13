@@ -1,36 +1,57 @@
 {
-  "name": "dsh-report-gen",
-  "version": "1.0.0",
-  "description": "DSH 报告生成器插件 — 从 JSON/CSV/Markdown 生成结构化报告",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "name": "@qingshanjiluo/dsh-report-gen",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: deterministic JSON/CSV/Markdown to Markdown report tools.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
-    "dist"
+    "lib/**/*.js",
+    "lib/**/*.d.ts",
+    "cordis.patch.yml",
+    "README.md"
   ],
   "scripts": {
-    "build": "tsdown",
-    "dev": "tsdown --watch",
-    "lint": "eslint src --ext .ts",
-    "typecheck": "tsc --noEmit"
+    "build": "tsc -p tsconfig.json && tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "keywords": [
-    "dsh",
-    "plugin",
+    "deepseek-harness",
+    "dsh-plugin",
+    "cordis",
     "report",
-    "generator",
     "json",
     "csv",
     "markdown"
   ],
   "license": "MIT",
-  "dependencies": {
-    "zod": "^3.23.0"
-  },
-  "devDependencies": {
-    "tsdown": "^0.11.0",
-    "typescript": "^5.5.0"
+  "engines": {
+    "node": "^22.19 || >=24"
   },
   "peerDependencies": {
-    "cordis": ">=4.0.0"
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6",
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "@types/node": "^22.10.0",
+    "tsdown": "^0.11.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

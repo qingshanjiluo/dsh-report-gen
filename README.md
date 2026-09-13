@@ -1,105 +1,41 @@
 # dsh-report-gen
 
-DSH 报告生成器插件 — 从 JSON/CSV/Markdown 数据生成结构化报告。
+DSH 报告生成插件：把 JSON / CSV / Markdown 文本确定性地转换为结构化 Markdown 报告。
 
-## 功能
-
-- **report_from_json**: 从 JSON 数据生成 Markdown 报告，自动识别数组和对象格式
-- **report_from_csv**: 从 CSV 文件生成 Markdown 表格报告
-- **report_from_markdown**: 将生成的 Markdown 报告保存为文件
-- **report_template**: 提供周报、月报、项目报告、性能报告模板
+三个工具全部是**纯字符串转换**：无模板引擎、不读写文件、不联网、不起子进程，因此行为完全确定、可离线单元测试。本插件运行时也不需要任何外部工具或服务。
 
 ## 安装
 
 ```bash
-npm install dsh-report-gen
+npx -y @deepseek-ai/dsh plugin --profile web add @qingshanjiluo/dsh-report-gen
 ```
-
-## 配置
-
-在 DSH 插件配置中添加：
-
-```yaml
-plugins:
-  dsh-report-gen:
-    enabled: true
-    outputDir: reports
-    template: standard  # standard | minimal | detailed
-```
-
-| 字段 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `enabled` | boolean | `true` | 是否启用插件 |
-| `outputDir` | string | `reports` | 报告输出目录 |
-| `template` | enum | `standard` | 报告模板风格 |
 
 ## 工具
 
-### report_from_json
+| 工具 | 参数 | 输出 |
+|------|------|------|
+| `report_from_json` | `dataText`（JSON 文本）、`title`（空串则用默认标题） | `ok` / `title` / `markdown` / `error`。对象数组渲染为 Markdown 表格并附 `## Statistics`（数值列 min/max/avg/sum，文本列 unique/top）；对象标量逐行内联；嵌套对象用围栏 JSON 块 |
+| `report_from_csv` | `csvText`（CSV 文本，首行为表头）、`title`（可空） | `ok` / `title` / `markdown` / `rowCount` / `colCount` / `stats` / `error`。支持引号字段（内嵌逗号、换行、双写引号），参差行自动补齐；数值列输出 `## Numeric Summary` 聚合 |
+| `report_markdown` | `mdText`（Markdown 文本） | `ok` / `markdown`（规范化后）/ `outline`（按层级缩进的标题大纲）/ `headings` / `error`。CRLF 转 LF、去行尾空白、合并多余空行、修正标题格式；代码围栏内标题不计入大纲 |
 
-从 JSON 数据生成报告。
+超长表格按 `maxTableRows` 截断并在报告中注明（如 `_2 of 5 rows shown (limit 2)._`）。
 
-**参数：**
-- `data`: 任意 JSON 数据（数组或对象）
-- `title`: 报告标题（默认：数据报告）
+## 配置
 
-**示例：**
-```json
-{
-  "data": [
-    {"name": "Alice", "score": 95},
-    {"name": "Bob", "score": 87}
-  ],
-  "title": "学生成绩"
-}
-```
-
-**返回：**
-- `markdown`: 生成的 Markdown 内容
-- `stats`: 统计摘要（数值列包含 min/max/avg/sum，文本列包含 unique/top）
-
-### report_from_csv
-
-从 CSV 文件生成报告。
-
-**参数：**
-- `file`: CSV 文件路径
-- `title`: 报告标题（默认：CSV 报告）
-
-### report_from_markdown
-
-将 Markdown 内容保存为文件。
-
-**参数：**
-- `content`: Markdown 文本
-- `filename`: 文件名（默认：report.md）
-
-### report_template
-
-生成预设报告模板。
-
-**参数：**
-- `type`: 模板类型（weekly | monthly | project | performance）
-
-## 命令
-
-```
-/report json|csv|save|template
-```
-
-## 统计摘要
-
-对于数组类型的 JSON 数据，插件会自动计算统计信息：
-
-- **数值列**: min, max, avg, sum
-- **文本列**: unique（唯一值数量）, top（出现频率最高的 5 项）
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `defaultTitle` | string | `数据报告` | 调用方未提供标题时使用的报告标题 |
+| `maxTableRows` | number | `200` | Markdown 表格最多渲染的行数，超出截断 |
+| `includeStatistics` | boolean | `true` | `report_from_json` 是否附加统计摘要小节 |
 
 ## 开发
 
 ```bash
 npm install
-npm run build
-npm run dev
+npm run typecheck          # tsc --noEmit
+npm run build              # tsc + tsdown -> lib/index.js / lib/index.d.ts
+npx vitest run             # 全部离线行为测试（无任何网络/子进程）
+node scripts/load-smoke.mjs  # 校验构建产物的加载面与工具注册
 ```
 
 ## License

@@ -1,10 +1,10 @@
-kind: patch
-metadata:
-  name: dsh-report-gen
-  version: 1.0.0
-  description: DSH 报告生成器插件
-  author: dsh-report-gen
-  license: MIT
-  homepage: https://github.com/qingshanjiluo/dsh-report-gen
-entry: dist/index.js
-client: client/index.tsx
+# dsh-report-gen bundle layer: inserts the host tool plugin into a profile's
+# layer stack. Install with:
+#   npx -y @deepseek-ai/dsh plugin --profile web add @qingshanjiluo/dsh-report-gen
+- insert:
+    - id: report-gen
+      name: '@qingshanjiluo/dsh-report-gen'
+      config:
+        defaultTitle: '数据报告'
+        maxTableRows: 200
+        includeStatistics: true
